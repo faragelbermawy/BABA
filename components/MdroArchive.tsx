@@ -1,0 +1,494 @@
+
+import React, { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { 
+  Camera, 
+  Trash2, 
+  Search,
+  Database,
+  Sparkles,
+  RefreshCw,
+  FileUp,
+  CheckCircle,
+  Clock,
+  Download,
+  Send,
+  History,
+  AlertTriangle,
+  Calendar,
+  Dna,
+  ArrowLeft,
+  FileDown,
+  Share2,
+  Eye,
+  MessageSquare
+} from 'lucide-react';
+import { gemini } from '../services/geminiService';
+import { storageService } from '../services/storageService';
+import { syncService } from '../services/syncService';
+import { db, sendToCloud, deleteFromCloud, getPhasePath } from '../services/firebase';
+import { ref, onValue } from "firebase/database";
+import { ClinicalReport, UserProgress } from '../types';
+import { jsPDF } from 'jspdf';
+import * as XLSX from 'xlsx';
+
+const DESIGNER_PHONE = "966508855131";
+
+const MdroArchive: React.FC = () => {
+  const navigate = useNavigate();
+  const [reports, setReports] = useState<ClinicalReport[]>([]);
+  const [progress, setProgress] = useState<UserProgress>(storageService.getProgress());
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isDesigner, setIsDesigner] = useState(true);
+  const [filter, setFilter] = useState('');
+  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [processingProgress, setProcessingProgress] = useState(0);
+  const [toast, setToast] = useState<{ message: string; show: boolean }>({ message: '', show: false });
+  
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    loadAllData();
+    setIsDarkMode(document.documentElement.classList.contains('dark'));
+    
+    // Real-time listener for findings
+    const findingsRef = ref(db, getPhasePath('findings'));
+    const unsubscribe = onValue(findingsRef, (snapshot) => {
+      const val = snapshot.val();
+      const cloudList = val ? Object.keys(val).map(key => ({ id: key, ...val[key], isMdroFinding: true })) : [];
+      
+      setReports(prev => {
+        const localFindings = storageService.getFindings();
+        const reportMap = new Map();
+        
+        // Add local first
+        localFindings.forEach(r => reportMap.set(r.id, r));
+        // Add cloud (overwrites if same ID)
+        cloudList.forEach(r => reportMap.set(r.id, r));
+        
+        const final = Array.from(reportMap.values());
+        // Sort by timestamp descending
+        return final.sort((a, b) => {
+          const dateA = new Date(a.timestamp || 0).getTime();
+          const dateB = new Date(b.timestamp || 0).getTime();
+          return dateB - dateA;
+        });
+      });
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  const loadAllData = () => {
+    const all = storageService.getFindings();
+    setReports(all);
+    setProgress(storageService.getProgress());
+  };
+
+  const showLocalToast = (msg: string) => {
+    setToast({ message: msg, show: true });
+    setTimeout(() => setToast({ message: '', show: false }), 3000);
+  };
+
+  const openInExternalReader = async (file: ClinicalReport) => {
+    const fullReport = await storageService.getReportWithData(file.id);
+    if (!fullReport || !fullReport.fileData) {
+      alert("No original image source available for this finding.");
+      return;
+    }
+
+    try {
+      const arr = fullReport.fileData.split(',');
+      const bstr = atob(arr[1]);
+      let n = bstr.length;
+      const u8arr = new Uint8Array(n);
+      while (n--) {
+        u8arr[n] = bstr.charCodeAt(n);
+      }
+      const blob = new Blob([u8arr], { type: fullReport.fileMimeType || 'image/jpeg' });
+      const url = URL.createObjectURL(blob);
+      window.open(url, '_blank');
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
+    } catch (e) {
+      alert("Error opening source file.");
+    }
+  };
+
+  const createPDFBlob = async (report: ClinicalReport): Promise<{ blob: Blob, filename: string }> => {
+    const fullReport = await storageService.getReportWithData(report.id);
+    const r = fullReport || report;
+
+    const doc = new jsPDF();
+    doc.setFillColor(185, 28, 28); 
+    doc.rect(0, 0, 210, 40, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFontSize(22);
+    doc.setFont('helvetica', 'bold');
+    doc.text('ARH-LTC', 20, 20);
+    doc.setFontSize(10);
+    doc.text('MDRO LABORATORY FINDING REPORT', 20, 30);
+
+    doc.setTextColor(50, 50, 50);
+    doc.setFontSize(16);
+    doc.text(r.title.toUpperCase(), 20, 55);
+    
+    doc.setFontSize(10);
+    doc.setFont('helvetica', 'normal');
+    doc.text(`Finding Date: ${r.reportDate || 'N/A'}`, 20, 65);
+    doc.text(`Unit/Ward: ${r.unitName || 'Unspecified'}`, 20, 72);
+    doc.text(`Recorded On: ${r.timestamp}`, 20, 79);
+
+    doc.setFont('helvetica', 'bold');
+    doc.text(`ORGANISM IDENTIFIED: ${r.mdroTransmission}`, 20, 95);
+
+    doc.text('AI EXECUTIVE TAKEAWAY:', 20, 115);
+    doc.setFont('helvetica', 'normal');
+    const splitSummary = doc.splitTextToSize(r.summary, 170);
+    doc.text(splitSummary, 20, 123);
+    
+    let y = 130 + (splitSummary.length * 6);
+
+    if (r.fileData && r.fileMimeType?.startsWith('image/') && r.fileData !== "__STORED_IN_IDB__") {
+      try {
+        if (y > 220) { doc.addPage(); y = 20; }
+        doc.setFont('helvetica', 'bold');
+        doc.text('SOURCE LAB EVIDENCE:', 20, y);
+        y += 10;
+        doc.addImage(r.fileData, 'JPEG', 20, y, 170, 0);
+      } catch (e) {
+        console.error("Image embedding failed", e);
+      }
+    }
+
+    const filename = `MDRO_Finding_${r.mdroTransmission?.replace(/\s+/g, '_')}_${r.id}.pdf`;
+    return { blob: doc.output('blob'), filename };
+  };
+
+  const exportToExcel = () => {
+    if (reports.length === 0) {
+      alert("No data to export.");
+      return;
+    }
+
+    // Format data for Excel
+    const data = reports.map(r => ({
+      'ID': r.id,
+      'Organism': r.mdroTransmission,
+      'Unit/Ward': r.unitName,
+      'Finding Date': r.reportDate,
+      'Recorded On': r.timestamp,
+      'Auditor': r.auditor || 'N/A',
+      'Staff Group': r.staffGroup || 'N/A',
+      'Audience': r.audienceName || 'N/A',
+      'Summary': r.summary
+    }));
+
+    const worksheet = XLSX.utils.json_to_sheet(data);
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, "MDRO Findings");
+
+    // Fix column widths
+    const wscols = [
+      {wch: 25}, // ID
+      {wch: 30}, // Organism
+      {wch: 20}, // Unit
+      {wch: 15}, // Finding Date
+      {wch: 25}, // Recorded On
+      {wch: 20}, // Auditor
+      {wch: 20}, // Staff Group
+      {wch: 20}, // Audience
+      {wch: 50}  // Summary
+    ];
+    worksheet['!cols'] = wscols;
+
+    XLSX.writeFile(workbook, `MDRO_Archive_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
+    showLocalToast("Excel Exported Successfully");
+  };
+
+  const handleDownloadReport = async (report: ClinicalReport) => {
+    const { blob, filename } = await createPDFBlob(report);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const shareReport = async (e: React.MouseEvent, report: ClinicalReport, platform: 'general' | 'whatsapp' = 'general') => {
+    e.preventDefault();
+    e.stopPropagation();
+    
+    const { blob, filename } = await createPDFBlob(report);
+    const file = new File([blob], filename, { type: 'application/pdf' });
+    const managerPhone = progress.managerPhone || DESIGNER_PHONE;
+
+    if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: `MDRO ALERT: ${report.mdroTransmission}`,
+          text: `Immediate Laboratory Finding in ${report.unitName}.`
+        });
+        return;
+      } catch (err) {
+        console.error("Native share failed", err);
+      }
+    }
+
+    // Fallback logic
+    handleDownloadReport(report);
+    
+    if (platform === 'whatsapp') {
+      const appUrl = window.location.origin;
+      const text = `*MDRO ALERT - ARH-LTC*\n\nOrganism: ${report.mdroTransmission}\nUnit: ${report.unitName}\n\nPDF report downloaded to terminal. Please attach it to this message manually.\n\nPortal: ${appUrl}`;
+      const waUrl = `https://wa.me/${managerPhone}?text=${encodeURIComponent(text)}`;
+      window.open(waUrl, '_blank');
+    } else {
+      alert("PDF downloaded. Use system tools to share manually.");
+    }
+  };
+
+  const processFile = async (file: File) => {
+    if (!file) return;
+    setIsProcessing(true);
+    setProcessingProgress(10);
+    try {
+      const reader = new FileReader();
+      reader.readAsDataURL(file);
+      reader.onload = async () => {
+        setProcessingProgress(40);
+        const fileData = reader.result as string;
+        const result = await gemini.analyzeReport(fileData.split(',')[1], file.type);
+        setProcessingProgress(90);
+        const newReport: ClinicalReport = {
+          id: `mdro-find-${Date.now()}`,
+          title: `MDRO FINDING: ${result.mdroTransmission}`,
+          unitName: result.unitName || "Unspecified Unit",
+          reportDate: result.reportDate || "Unknown Date",
+          mdroTransmission: result.mdroTransmission || "Unknown Organism",
+          timestamp: new Date().toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
+          analysisDate: new Date().toISOString(),
+          extractedScores: { handHygiene: 0, ppe: 0, environmental: 0, equipment: 0 },
+          summary: result.summary || "Laboratory confirmed MDRO transmission finding.",
+          status: 'analyzed',
+          isMdroFinding: true,
+          checkedItems: result.checkedItems,
+          auditor: result.auditor || "N/A",
+          audienceName: result.audienceName || "N/A",
+          staffGroup: result.staffGroup || "N/A",
+          fileData: fileData,
+          fileMimeType: file.type
+        };
+        storageService.saveReport(newReport);
+        
+        // Sync to Firebase
+        await sendToCloud('findings', newReport);
+
+        // Sync to Google Sheets
+        syncService.sendToGoogleSheets({
+          type: 'mdro_finding',
+          ...newReport
+        });
+
+        setProcessingProgress(100);
+        setTimeout(() => { setIsProcessing(false); showLocalToast("Finding Logged Successfully"); }, 500);
+      };
+    } catch (err) {
+      setIsProcessing(false);
+      alert("Analysis Failed. Please try again.");
+    }
+  };
+
+  const handleMarkAsRead = (id: string, e?: React.MouseEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    storageService.markAsRead(id);
+    setReports(prev => prev.map(r => r.id === id ? { ...r, isNew: false } : r));
+    showLocalToast("Marked as Read");
+  };
+
+  const deleteFinding = async (e: React.MouseEvent, id: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (window.confirm("Are you sure you want to delete this finding?")) {
+      await deleteFromCloud('findings', id);
+      storageService.deleteReport(id);
+      loadAllData();
+      showLocalToast("Record Purged");
+    }
+  };
+
+  const filtered = reports.filter(r => 
+    !r.isNew && (
+      (r.mdroTransmission?.toLowerCase() || '').includes(filter.toLowerCase()) || 
+      (r.unitName?.toLowerCase() || '').includes(filter.toLowerCase())
+    )
+  );
+
+  return (
+    <div className="max-w-6xl mx-auto space-y-10 animate-in fade-in duration-500 pb-20">
+      {toast.show && (
+        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-[600] animate-in slide-in-from-top-4">
+          <div className="bg-slate-900 text-white px-6 py-3 rounded-2xl shadow-2xl flex items-center gap-3 border border-white/10">
+            <CheckCircle className="w-5 h-5 text-emerald-400" />
+            <span className="text-[10px] font-black uppercase tracking-widest">{toast.message}</span>
+          </div>
+        </div>
+      )}
+
+      <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-8 pb-10 border-b border-slate-100 dark:border-slate-800">
+        <div className="space-y-4">
+           <button type="button" onClick={() => navigate('/')} className="flex items-center gap-2 text-slate-400 hover:text-red-600 transition-colors group cursor-pointer">
+              <ArrowLeft className="w-4 h-4 group-hover:-translate-x-1 transition-transform" />
+              <span className="text-[10px] font-black uppercase tracking-widest">Back to Hub</span>
+           </button>
+           <div className="flex items-center gap-5">
+              <div className="bg-red-600 p-5 rounded-[2rem] shadow-2xl shadow-red-900/30"><Dna className="w-10 h-10 text-white" /></div>
+              <div>
+                 <h2 className="text-4xl md:text-6xl font-black uppercase tracking-tighter leading-none">MDRO Findings</h2>
+                 <p className="text-slate-400 font-bold text-sm md:text-lg mt-2 tracking-tight">Active Transmission Tracking Archive</p>
+              </div>
+           </div>
+        </div>
+        <div className="flex flex-wrap gap-4">
+           <button type="button" onClick={() => fileInputRef.current?.click()} className="bg-red-600 text-white px-8 py-5 rounded-[2rem] font-black text-[10px] uppercase tracking-widest flex items-center gap-3 shadow-xl active:scale-95 cursor-pointer"><FileUp className="w-5 h-5" /> Upload Report</button>
+           <button type="button" onClick={() => cameraInputRef.current?.click()} className="bg-slate-900 text-white px-8 py-5 rounded-[2rem] font-black text-[10px] uppercase tracking-widest flex items-center gap-3 shadow-xl active:scale-95 cursor-pointer"><Camera className="w-5 h-5" /> Scan Finding</button>
+           <input ref={fileInputRef} type="file" accept="image/*,application/pdf" onChange={(e) => processFile(e.target.files?.[0]!)} className="hidden" />
+           <input ref={cameraInputRef} type="file" accept="image/*" capture="environment" onChange={(e) => processFile(e.target.files?.[0]!)} className="hidden" />
+        </div>
+      </header>
+
+      {isProcessing ? (
+        <div className="p-20 rounded-[4rem] text-center border-4 border-dashed border-red-100 bg-red-50/30 flex flex-col items-center gap-8 animate-pulse">
+           <div className="bg-white p-10 rounded-full shadow-2xl"><RefreshCw className="w-12 h-12 text-red-600 animate-spin" /></div>
+           <h4 className="text-3xl font-black uppercase tracking-tighter text-red-900">Analyzing Clinical Data...</h4>
+           <div className="w-64 h-2 bg-slate-200 rounded-full overflow-hidden"><div className="h-full bg-red-600" style={{ width: `${processingProgress}%` }} /></div>
+        </div>
+      ) : (
+        <div className="space-y-8">
+           <div className="flex items-center justify-between px-2">
+              <h3 className="font-black text-slate-500 text-[12px] uppercase tracking-[0.4em] flex items-center gap-4"><History className="w-5 h-5 opacity-40" /> Archive Stream</h3>
+              <div className="relative group">
+                 <Search className="absolute left-5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                 <input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Search organism..." className={`pl-14 pr-8 py-5 rounded-[2rem] border-none outline-none text-sm font-bold w-full md:w-80 ${isDarkMode ? 'bg-slate-900' : 'bg-slate-100'}`} />
+              </div>
+           </div>
+
+           {filtered.length > 0 ? (
+             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+               {filtered.map((r) => {
+                 const hasSource = r.fileData || r.fileData === "__STORED_IN_IDB__";
+                 return (
+                   <div key={r.id} className="bg-white dark:bg-slate-900 p-6 rounded-[40px] shadow-sm transition-all hover:shadow-md group relative">
+                        {/* المربع الصغير بتاع الأيقونة */}
+                        <div className="bg-slate-50 dark:bg-slate-800 w-12 h-12 rounded-2xl flex items-center justify-center mb-4 group-hover:scale-110 transition-transform duration-300">
+                          <AlertTriangle className="text-red-600 w-6 h-6" />
+                        </div>
+
+                        {/* زر الحذف للمصمم */}
+                        <button 
+                          type="button" 
+                          onClick={(e) => deleteFinding(e, r.id)} 
+                          className="absolute top-6 right-6 p-2 rounded-xl bg-red-50 text-red-600 hover:bg-red-600 hover:text-white transition-all opacity-0 group-hover:opacity-100"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+
+                        {/* العنوان */}
+                        <h3 className="text-slate-900 dark:text-white font-bold uppercase tracking-tight text-lg mb-1">
+                          {r.mdroTransmission}
+                          {r.isNew && (
+                            <span className="ml-2 px-2 py-0.5 bg-amber-500 text-white rounded-full text-[8px] font-black uppercase tracking-widest animate-pulse align-middle">
+                              New
+                            </span>
+                          )}
+                        </h3>
+                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-4">{r.unitName}</p>
+
+                        {/* البيانات (Found On & Status) */}
+                        <div className="flex justify-between mt-6 mb-6">
+                          <div>
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400 uppercase block mb-1">Found On</span>
+                            <p className="text-sm font-bold dark:text-white">{r.reportDate}</p>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400 uppercase block mb-1">Status</span>
+                            <p className="text-sm font-bold text-red-600">ALERT</p>
+                          </div>
+                        </div>
+
+                        {/* AI Insight */}
+                        <div className="pt-4 border-t border-slate-50 dark:border-white/5 mb-6">
+                          <p className="text-[10px] font-black text-amber-600 uppercase mb-1 flex items-center gap-2">
+                            <Sparkles className="w-3 h-3" /> AI Insight
+                          </p>
+                          <p className="text-xs font-bold text-slate-500 italic line-clamp-2">"{r.summary}"</p>
+                        </div>
+
+                        {/* Actions */}
+                        <div className="flex flex-col gap-2">
+                          <div className="flex gap-2">
+                            {hasSource && (
+                              <button type="button" onClick={() => openInExternalReader(r)} className="flex-1 bg-slate-900 text-white py-3 rounded-xl font-bold text-[10px] uppercase flex items-center justify-center gap-2 active:scale-95 transition-all">
+                                <Eye className="w-3.5 h-3.5" /> View
+                              </button>
+                            )}
+                            <button type="button" onClick={() => handleDownloadReport(r)} className="flex-1 bg-blue-600 text-white py-3 rounded-xl font-bold text-[10px] uppercase flex items-center justify-center gap-2 active:scale-95 transition-all">
+                              <FileDown className="w-3.5 h-3.5" /> PDF
+                            </button>
+                          </div>
+                          <div className="flex gap-2">
+                            {r.isNew && (
+                              <button type="button" onClick={(e) => handleMarkAsRead(r.id, e)} className="flex-1 bg-amber-500 text-white py-3 rounded-xl font-bold text-[10px] uppercase flex items-center justify-center gap-2 active:scale-95 transition-all">
+                                <CheckCircle className="w-3.5 h-3.5" /> Read
+                              </button>
+                            )}
+                            <button type="button" onClick={(e) => shareReport(e, r, 'general')} className="flex-1 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 py-3 rounded-xl font-bold text-[10px] uppercase flex items-center justify-center gap-2 active:scale-95 transition-all">
+                              <Share2 className="w-3.5 h-3.5" /> Share
+                            </button>
+                            <button type="button" onClick={(e) => shareReport(e, r, 'whatsapp')} className="flex-1 bg-emerald-600 text-white py-3 rounded-xl font-bold text-[10px] uppercase flex items-center justify-center gap-2 active:scale-95 transition-all">
+                              <MessageSquare className="w-3.5 h-3.5" /> WhatsApp
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+             </div>
+           ) : (
+             <div className="py-40 text-center flex flex-col items-center gap-8 bg-slate-50 dark:bg-slate-900/30 rounded-[5rem] border-4 border-dashed border-slate-100 dark:border-slate-800">
+                <Database className="w-20 h-20 text-slate-200" />
+                <div className="space-y-2">
+                   <h4 className="text-3xl font-black uppercase tracking-tighter text-amber-300">Archive Empty</h4>
+                   <p className="text-sm font-bold text-slate-400 uppercase tracking-widest">Upload a MDRO report to begin tracking.</p>
+                </div>
+             </div>
+           )}
+        </div>
+      )}
+
+      {/* Export All Button */}
+      {reports.length > 0 && (
+        <div className="pt-10 border-t border-slate-100 dark:border-white/5 flex justify-center">
+           <button 
+             type="button" 
+             onClick={exportToExcel}
+             className="bg-emerald-600 hover:bg-emerald-500 text-white px-12 py-6 rounded-[2.5rem] font-black text-sm uppercase tracking-widest flex items-center gap-4 shadow-2xl shadow-emerald-900/20 active:scale-95 transition-all cursor-pointer group"
+           >
+              <FileDown className="w-6 h-6 group-hover:bounce" />
+              Export All Findings to Excel
+           </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default MdroArchive;

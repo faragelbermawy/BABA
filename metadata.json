@@ -1,0 +1,8 @@
+{
+  "name": "ARH-LT final ",
+  "description": "The official clinical intelligence and educational platform for MDRO prevention at ARH-LTC. Version 1.1.0 (Build 2026-03-01)",
+  "requestFramePermissions": [
+    "microphone",
+    "camera"
+  ]
+}
